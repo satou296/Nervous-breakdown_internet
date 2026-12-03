@@ -369,6 +369,35 @@ test('サーバー起動：おかしなメッセージや1接続からの連打�
   }
 });
 
+test('サーバー起動：返事を受け取らずに ping を送り続ける接続は切り、ほかの人は遊べる', async () => {
+  // ping への返事（pong）は ws が自動で送り、RateLimiter を通らない。
+  // 受け取られない返事をため続けると、メモリが尽きてサーバーが落ちる（GHSA-37g9-w4hg-h9qr。ws 8.23.0 で修正）
+  const server = createGameServer({ ...loadServerConfig({ PORT: '0', LOG_LEVEL: 'silent' }), port: 0 });
+  await server.listen();
+  const { port } = server.httpServer.address();
+  let attacker;
+  try {
+    attacker = await connectClient(port);
+    attacker.ws.on('error', () => {});   // 切られるのが正しいので、切断のエラーは無視する
+    attacker.ws.pause();
+    const payload = Buffer.alloc(125);
+    const ping = () => new Promise(resolve => attacker.ws.ping(payload, err => resolve(!err)));
+    let cut = false;
+    for (let sent = 0; sent < 200_000 && !cut; sent += 1000) {
+      cut = (await Promise.all(Array.from({ length: 1000 }, ping))).includes(false);
+    }
+    assert.ok(cut, 'ping を送り続ける接続が切られませんでした');
+
+    const player = await connectClient(port);
+    player.send(ClientMessage.CreateRoom, { name: 'ホスト', difficultyId: 'normal', deckSize: 20 });
+    await player.next(ServerMessage.RoomJoined);
+    player.ws.close();
+  } finally {
+    attacker?.ws.terminate();
+    await server.close();
+  }
+});
+
 test('サーバー起動：待合室でホストが戻らなければ次の人がホストになり、残った人で始められる', async () => {
   const config = { ...loadServerConfig({ PORT: '0', LOG_LEVEL: 'silent' }), port: 0, lobbySeatGraceMs: 400 };
   const server = createGameServer(config);
